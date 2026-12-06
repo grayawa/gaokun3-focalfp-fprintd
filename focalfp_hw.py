@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """
-Hardware interface for /dev/focaltech_fp (FocalTech FTE7001 / FT9769 + FT9391
-via QSEE fingerpr.mbn on Huawei MateBook E Go / gaokun3).
+Hardware interface for FocalTech FTE7001 / FT9769 + FT9391 via QSEE
+fingerpr.mbn on Huawei MateBook E Go (gaokun3).
+
+Supports both:
+  - /dev/gaokun3_fpcmd  (upstream gaokun3/kernel restricted QSEE transport)
+  - /dev/focaltech_fp   (legacy raw QSEECOM bridge fallback)
 """
 import ctypes
 import fcntl
@@ -9,7 +13,6 @@ import os
 import struct
 import time
 import numpy as np
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 _IOC_NRBITS = 8
 _IOC_TYPEBITS = 8
@@ -18,12 +21,21 @@ _IOC_NRSHIFT = 0
 _IOC_TYPESHIFT = _IOC_NRSHIFT + _IOC_NRBITS
 _IOC_SIZESHIFT = _IOC_TYPESHIFT + _IOC_TYPEBITS
 _IOC_DIRSHIFT = _IOC_SIZESHIFT + _IOC_SIZEBITS
+_IOC_NONE = 0
 _IOC_WRITE = 1
 _IOC_READ = 2
 
 
 def _IOC(d, t, nr, sz):
     return (d << _IOC_DIRSHIFT) | (ord(t) << _IOC_TYPESHIFT) | (nr << _IOC_NRSHIFT) | (sz << _IOC_SIZESHIFT)
+
+
+def _IO(t, nr):
+    return _IOC(_IOC_NONE, t, nr, 0)
+
+
+def _IOW(t, nr, sz):
+    return _IOC(_IOC_WRITE, t, nr, sz)
 
 
 def _IOR(t, nr, sz):
@@ -34,6 +46,9 @@ def _IOWR(t, nr, sz):
     return _IOC(_IOC_READ | _IOC_WRITE, t, nr, sz)
 
 
+FPCMD_DEV_PATH = "/dev/gaokun3_fpcmd"
+LEGACY_DEV_PATH = "/dev/focaltech_fp"
+
 FOCALFP_TA_CMD_SPI_MODE = 0x8023
 
 SENSOR_W = 40
@@ -43,6 +58,28 @@ SENSOR_RAW_BYTES = SENSOR_PIXELS * 2  # 15680 = 0x3d40
 
 AES_KEY = bytes.fromhex("eb4aa01368d846470d2baee39d020fdf")
 AES_IV = bytes.fromhex("d5aa36a54b7b1835f237d3f0c54549bb")
+
+GAOKUN3_FPCMD_SENSOR_GOODIX = 0
+GAOKUN3_FPCMD_SENSOR_FOCALTECH = 1
+
+
+class _Gaokun3FpcmdCapture(ctypes.Structure):
+    _fields_ = [
+        ("image_bytes", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+        ("user_ptr", ctypes.c_uint64),
+    ]
+
+
+FPCMD_IOC_LOAD = _IO("G", 0x00)
+FPCMD_IOC_UNLOAD = _IO("G", 0x01)
+FPCMD_IOC_INIT = _IO("G", 0x02)
+FPCMD_IOC_PROBE = _IO("G", 0x03)
+FPCMD_IOC_WAKE = _IO("G", 0x04)
+FPCMD_IOC_CAPTURE = _IOWR("G", 0x05, ctypes.sizeof(_Gaokun3FpcmdCapture))
+FPCMD_IOC_GET_FINGER_STATUS = _IOR("G", 0x06, ctypes.sizeof(ctypes.c_uint8))
+FPCMD_IOC_SET_SENSOR = _IOW("G", 0x07, ctypes.sizeof(ctypes.c_uint32))
+FPCMD_IOC_GET_SENSOR = _IOR("G", 0x08, ctypes.sizeof(ctypes.c_uint32))
 
 
 class _FocalfpInfo(ctypes.Structure):
@@ -105,22 +142,48 @@ def _parse_frame(raw: bytes):
 
 
 class FocalFPDevice:
-    def __init__(self, path: str = "/dev/focaltech_fp"):
-        self.path = path
+    def __init__(self, path: str | None = None):
+        self._explicit_path = path
+        self.path = path or (FPCMD_DEV_PATH if os.path.exists(FPCMD_DEV_PATH) else LEGACY_DEV_PATH)
         self.fd = -1
-        self._cipher = Cipher(algorithms.AES(AES_KEY), modes.CBC(AES_IV))
+        self._use_fpcmd = False
+        self._cipher = None
+
+    def _get_legacy_cipher(self):
+        if self._cipher is None:
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+            self._cipher = Cipher(algorithms.AES(AES_KEY), modes.CBC(AES_IV))
+        return self._cipher
 
     def open(self):
         if self.fd >= 0:
             return
+        if self._explicit_path is None:
+            self.path = FPCMD_DEV_PATH if os.path.exists(FPCMD_DEV_PATH) else LEGACY_DEV_PATH
+        self._use_fpcmd = os.path.basename(self.path) == os.path.basename(FPCMD_DEV_PATH)
         self.fd = os.open(self.path, os.O_RDWR)
-        self._set_spi_mode1()
-        if not self.wake_mcu():
+        try:
+            if self._use_fpcmd:
+                sensor = ctypes.c_uint32(GAOKUN3_FPCMD_SENSOR_FOCALTECH)
+                fcntl.ioctl(self.fd, FPCMD_IOC_SET_SENSOR, sensor)
+                fcntl.ioctl(self.fd, FPCMD_IOC_LOAD)
+                fcntl.ioctl(self.fd, FPCMD_IOC_INIT)
+            else:
+                self._set_spi_mode1()
+                if not self.wake_mcu():
+                    raise RuntimeError("Failed to wake FT9769 MCU")
+        except Exception:
             self.close()
-            raise RuntimeError("Failed to wake FT9769 MCU")
+            raise
 
     def close(self):
         if self.fd >= 0:
+            if self._use_fpcmd:
+                try:
+                    fcntl.ioctl(self.fd, FPCMD_IOC_UNLOAD)
+                except OSError:
+                    pass
             os.close(self.fd)
             self.fd = -1
 
@@ -159,6 +222,12 @@ class FocalFPDevice:
         self._ta_cmd(FOCALFP_TA_CMD_SPI_MODE, tx=b"\x00\x00\x00", rx_len=0)
 
     def wake_mcu(self, retries: int = 5) -> bool:
+        if self._use_fpcmd:
+            try:
+                fcntl.ioctl(self.fd, FPCMD_IOC_WAKE)
+                return True
+            except OSError:
+                return False
         for _ in range(retries):
             self._spi_xfer(tx=b"\x00")
             time.sleep(0.020)
@@ -190,19 +259,39 @@ class FocalFPDevice:
         return self._sc_cmd(0x88, bytes([addr, length]), max_data=length, delay_ms=1)
 
     def clear_finger_status(self):
+        if self._use_fpcmd:
+            fcntl.ioctl(self.fd, FPCMD_IOC_WAKE)
+            return
         self.read_info(0x1C, 1)
 
     def query_finger_ready(self) -> bool:
+        if self._use_fpcmd:
+            st = ctypes.c_uint8(0)
+            fcntl.ioctl(self.fd, FPCMD_IOC_GET_FINGER_STATUS, st)
+            return bool(st.value)
         st, data = self.read_info(0x1D, 1)
         return st == 0x04 and len(data) >= 1 and bool(data[0] & 0x01)
 
     def query_finger_present(self) -> bool:
         """Check raw finger presence via 0x8e 73 01 (0x05 = on, 0x06 = off)."""
+        if self._use_fpcmd:
+            return self.query_finger_ready()
         st, data = self._sc_cmd(0x8E, b"\x73\x01", max_data=1, delay_ms=1)
         return st == 0x04 and len(data) >= 1 and data[0] == 0x05
 
     def read_raw_image(self) -> np.ndarray:
         """Read pre-captured 16-bit raw image (returns 40x196 uint16 array, horizontal)."""
+        if self._use_fpcmd:
+            buf = (ctypes.c_uint8 * SENSOR_RAW_BYTES)()
+            cap = _Gaokun3FpcmdCapture(
+                image_bytes=SENSOR_RAW_BYTES,
+                reserved=0,
+                user_ptr=ctypes.addressof(buf),
+            )
+            fcntl.ioctl(self.fd, FPCMD_IOC_CAPTURE, cap)
+            arr = np.frombuffer(buf, dtype="<u2").reshape(SENSOR_H, SENSOR_W).copy()
+            return arr.T  # shape (40, 196)
+
         sram_payload = struct.pack(">BBH", 0x34, 0x00, SENSOR_RAW_BYTES)
         raw_frame = b""
         for attempt in range(3):
@@ -217,7 +306,7 @@ class FocalFPDevice:
         else:
             raise IOError(f"Failed to read 0x8b SRAM image (hdr={raw_frame[:8].hex(' ')})")
 
-        dec = self._cipher.decryptor()
+        dec = self._get_legacy_cipher().decryptor()
         pt = dec.update(raw_frame[4 : 4 + SENSOR_RAW_BYTES]) + dec.finalize()
         # Raw array is (196, 40) uint16 LE; transpose to (40, 196) horizontal orientation
         arr = np.frombuffer(pt, dtype="<u2").reshape(SENSOR_H, SENSOR_W).copy()
