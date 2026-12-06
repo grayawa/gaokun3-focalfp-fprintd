@@ -346,7 +346,16 @@ class FprintDevice(dbus.service.Object):
         self._cancel_ev.clear()
         self._set_prop("finger-needed", dbus.Boolean(True))
         log.info("VerifyStart user=%s requested=%s targets=%s", user, finger, target_fingers)
-        self.VerifyFingerSelected(dbus.String(selected))
+
+        # Emit VerifyFingerSelected *after* VerifyStart returns its D-Bus reply,
+        # otherwise pam_fprintd drops it as "Unexpected VerifyFingerSelected"
+        # before its verify_started_cb runs and shows no prompt in sudo.
+        def _emit_selected(sel=selected):
+            if self._op_mode == "verify":
+                self.VerifyFingerSelected(dbus.String(sel))
+            return False
+
+        GLib.timeout_add(15, _emit_selected)
 
         self._worker = threading.Thread(
             target=self._verify_worker, args=(user, target_fingers), daemon=True
