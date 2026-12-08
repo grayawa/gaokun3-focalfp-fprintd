@@ -26,7 +26,8 @@ cat > /etc/systemd/system/fprintd.service.d/focalfp.conf <<'EOF'
 ExecStart=
 ExecStart=/usr/bin/python3 /usr/local/lib/focalfp-fprintd/focalfp_fprintd.py
 Environment=PYTHONUNBUFFERED=1
-# focalfp-fprintd needs /dev/focaltech_fp, /var/lib/focalfp, and Python ctypes/numpy
+# focalfp-fprintd needs /dev/gaokun3_fpcmd (or legacy /dev/focaltech_fp), /var/lib/focalfp, and Python ctypes/numpy
+DeviceAllow=/dev/gaokun3_fpcmd rw
 DeviceAllow=/dev/focaltech_fp rw
 ReadWritePaths=/var/lib/focalfp
 PrivateDevices=no
