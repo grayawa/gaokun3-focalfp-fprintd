@@ -5,8 +5,8 @@ Drop-in `net.reactivated.Fprint` D-Bus daemon for the **FocalTech FTE7001**
 
 ## Prerequisites
 
-1. Kernel driver `qcom_qseecom_focalfp` loaded with `/dev/focaltech_fp` present, and OEM QSEE TA installed at:
-   `/lib/firmware/qcom/sc8280xp/HUAWEI/gaokun3/fingerpr.mbn`
+1. Kernel driver providing `/dev/gaokun3_fpcmd` (supports both `gaokun3-dev/linux` and `gaokun3/kernel` ABIs) or legacy `/dev/focaltech_fp`, and the OEM QSEE TA (`fingerpr.mbn`) installed at:
+   - `/lib/firmware/qcom/sc8280xp/HUAWEI/gaokun3/fingerpr.mbn` (with `/lib/firmware/qcom/gaokun3/fingerpr.mbn` for `gaokun3/kernel`, and `/vendor/firmware/fingerpr.mbn` for `gaokun3-dev/linux` — `install.sh` links the latter automatically if found under `/lib/firmware`).
 2. Upstream `fprintd` package installed (provides `pam_fprintd.so`, `fprintd-enroll`, `fprintd-verify`, and desktop settings integration):
    ```bash
    sudo oma install fprintd

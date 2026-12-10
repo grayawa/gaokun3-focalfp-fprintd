@@ -3,8 +3,8 @@
 Hardware interface for FocalTech FTE7001 / FT9769 + FT9391 via QSEE
 fingerpr.mbn on Huawei MateBook E Go (gaokun3).
 
-Supports both:
-  - /dev/gaokun3_fpcmd  (upstream gaokun3/kernel restricted QSEE transport)
+Supports:
+  - /dev/gaokun3_fpcmd  (gaokun3-dev/linux & gaokun3/kernel restricted QSEE transport)
   - /dev/focaltech_fp   (legacy raw QSEECOM bridge fallback)
 """
 import ctypes
@@ -59,8 +59,11 @@ SENSOR_RAW_BYTES = SENSOR_PIXELS * 2  # 15680 = 0x3d40
 AES_KEY = bytes.fromhex("eb4aa01368d846470d2baee39d020fdf")
 AES_IV = bytes.fromhex("d5aa36a54b7b1835f237d3f0c54549bb")
 
+# gaokun3/kernel PR #4 uses GOODIX=0, FOCALTECH=1 (with IOC_GET_SENSOR + plaintext CAPTURE).
+# gaokun3-dev/linux uses FOCALTECH=0, GOODIX=1 (no IOC_GET_SENSOR + AES-128-CBC CAPTURE).
 GAOKUN3_FPCMD_SENSOR_GOODIX = 0
 GAOKUN3_FPCMD_SENSOR_FOCALTECH = 1
+GAOKUN3_DEV_SENSOR_FOCALTECH = 0
 
 
 class _Gaokun3FpcmdCapture(ctypes.Structure):
@@ -147,6 +150,8 @@ class FocalFPDevice:
         self.path = path or (FPCMD_DEV_PATH if os.path.exists(FPCMD_DEV_PATH) else LEGACY_DEV_PATH)
         self.fd = -1
         self._use_fpcmd = False
+        self._fpcmd_encrypted = False
+        self._fpcmd_captured = False
         self._cipher = None
 
     def _get_legacy_cipher(self):
@@ -165,7 +170,20 @@ class FocalFPDevice:
         self.fd = os.open(self.path, os.O_RDWR)
         try:
             if self._use_fpcmd:
-                sensor = ctypes.c_uint32(GAOKUN3_FPCMD_SENSOR_FOCALTECH)
+                # Auto-detect gaokun3/kernel PR #4 vs gaokun3-dev/linux ABI:
+                # PR #4 exposes _IOR('G', 0x08, u32) GET_SENSOR, uses FOCALTECH=1,
+                # and returns decrypted plaintext from CAPTURE.
+                # gaokun3-dev/linux has no GET_SENSOR (0x08 is _IOW ARM_FDT -> ENOTTY),
+                # uses FOCALTECH=0, and returns AES-128-CBC ciphertext from CAPTURE.
+                probe_sensor = ctypes.c_uint32(0)
+                try:
+                    fcntl.ioctl(self.fd, FPCMD_IOC_GET_SENSOR, probe_sensor)
+                    self._fpcmd_encrypted = False
+                    sensor = ctypes.c_uint32(GAOKUN3_FPCMD_SENSOR_FOCALTECH)
+                except OSError:
+                    self._fpcmd_encrypted = True
+                    sensor = ctypes.c_uint32(GAOKUN3_DEV_SENSOR_FOCALTECH)
+                self._fpcmd_captured = False
                 fcntl.ioctl(self.fd, FPCMD_IOC_SET_SENSOR, sensor)
                 fcntl.ioctl(self.fd, FPCMD_IOC_LOAD)
                 fcntl.ioctl(self.fd, FPCMD_IOC_INIT)
@@ -260,7 +278,12 @@ class FocalFPDevice:
 
     def clear_finger_status(self):
         if self._use_fpcmd:
-            fcntl.ioctl(self.fd, FPCMD_IOC_WAKE)
+            if self._fpcmd_encrypted:
+                if self._fpcmd_captured:
+                    fcntl.ioctl(self.fd, FPCMD_IOC_INIT)
+                    self._fpcmd_captured = False
+            else:
+                fcntl.ioctl(self.fd, FPCMD_IOC_WAKE)
             return
         self.read_info(0x1C, 1)
 
@@ -289,6 +312,13 @@ class FocalFPDevice:
                 user_ptr=ctypes.addressof(buf),
             )
             fcntl.ioctl(self.fd, FPCMD_IOC_CAPTURE, cap)
+            self._fpcmd_captured = True
+            if self._fpcmd_encrypted:
+                dec = self._get_legacy_cipher().decryptor()
+                pt = dec.update(bytes(buf)) + dec.finalize()
+                arr = np.frombuffer(pt, dtype="<u2").reshape(SENSOR_H, SENSOR_W).copy()
+                arr[0, 0] = arr[0, 1]
+                return arr.T  # shape (40, 196)
             arr = np.frombuffer(buf, dtype="<u2").reshape(SENSOR_H, SENSOR_W).copy()
             return arr.T  # shape (40, 196)
 

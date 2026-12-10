@@ -19,6 +19,21 @@ install -m 0755 "${SRC_DIR}/focalfp_fprintd.py" "${INSTALL_DIR}/focalfp_fprintd.
 
 install -d -m 0700 /var/lib/focalfp
 
+# gaokun3-dev/linux reads the TA from /vendor/firmware/fingerpr.mbn by default;
+# link it automatically if the firmware already exists under /lib/firmware.
+if [[ ! -e /vendor/firmware/fingerpr.mbn ]]; then
+    for fw_src in \
+        /lib/firmware/qcom/sc8280xp/HUAWEI/gaokun3/fingerpr.mbn \
+        /lib/firmware/qcom/gaokun3/fingerpr.mbn; do
+        if [[ -r "${fw_src}" ]]; then
+            echo "Linking /vendor/firmware/fingerpr.mbn -> ${fw_src}..."
+            install -d -m 0755 /vendor/firmware
+            ln -sfn "${fw_src}" /vendor/firmware/fingerpr.mbn
+            break
+        fi
+    done
+fi
+
 echo "[2/4] Creating systemd drop-in override for fprintd.service..."
 install -d -m 0755 /etc/systemd/system/fprintd.service.d
 cat > /etc/systemd/system/fprintd.service.d/focalfp.conf <<'EOF'
